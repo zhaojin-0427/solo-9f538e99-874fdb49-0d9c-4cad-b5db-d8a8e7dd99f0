@@ -11,9 +11,19 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 from . import database as db
-from .models import CalibrationPayload, JobCreate, ManuscriptUpload, SheetPayload
+from .models import (
+    BoxClaimCreate,
+    CalibrationPayload,
+    JobCreate,
+    ManuscriptUpload,
+    PrintRunCreate,
+    ScrapCreate,
+    SheetPayload,
+)
+from . import print_service as ps
 from .service import run_job
 from .solver import MAX_SHEETS, SolverError
+from .ranges import RangeError
 
 
 @asynccontextmanager
@@ -201,6 +211,83 @@ def rerun_job(jid: int, calibration_id: int | None = None) -> dict[str, Any]:
     t.start()
     return {"job_id": new_id, "status": "queued",
             "manuscript_id": old["manuscript_id"], "calibration_id": target_cal}
+
+
+# ---------------- 印后：印量登记 / 领箱 / 报废 / 封箱 ----------------
+
+@app.post("/print-runs", status_code=201, tags=["print-ops"])
+def register_print_run(payload: PrintRunCreate) -> dict[str, Any]:
+    """凭有可行排版结果的任务号登记印量（单次 ≤ 10 万册）。
+
+    册号沿历史登记连续顺延；整批纸张从 1 连续编号，每册沿用原任务张序。
+    """
+    try:
+        return ps.register_print_run(payload.job_id, payload.quantity)
+    except ps.PrintServiceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/print-runs", tags=["print-ops"])
+def list_print_runs() -> list[dict[str, Any]]:
+    return ps.list_print_runs()
+
+
+@app.post("/box-orders/claim", status_code=201, tags=["print-ops"])
+def claim_box(payload: BoxClaimCreate) -> dict[str, Any]:
+    """选 5/10/20 册，领取最早一段连续可用册的箱单；无合适号段返回 409。"""
+    try:
+        return ps.claim_box(payload.box_size)
+    except ps.PrintServiceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ps.ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/box-orders", tags=["print-ops"])
+def list_box_orders(status: str | None = None) -> list[dict[str, Any]]:
+    """查箱单（可按 open/sealed/void 过滤）。重启后仍可查询、封箱。"""
+    if status is not None and status not in ("open", "sealed", "void"):
+        raise HTTPException(
+            status_code=422, detail="status 只支持 open/sealed/void"
+        )
+    return ps.list_box_orders(status)
+
+
+@app.get("/box-orders/{order_id}", tags=["print-ops"])
+def get_box_order(order_id: int) -> dict[str, Any]:
+    order = ps.get_box_order(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"箱单 {order_id} 不存在")
+    return order
+
+
+@app.post("/box-orders/{order_id}/seal", tags=["print-ops"])
+def seal_box(order_id: int) -> dict[str, Any]:
+    """凭箱单号封箱；与先办成的报废冲突时返回 409。"""
+    try:
+        return ps.seal_box(order_id)
+    except ps.PrintServiceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ps.ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/scrap", status_code=201, tags=["print-ops"])
+def scrap_sheets(payload: ScrapCreate) -> dict[str, Any]:
+    """质检员报废一段纸张流水号（含首尾）。
+
+    未封箱受波及单作废（完好册可再领）；已封箱保留并在结果中列出受影响箱号。
+    """
+    try:
+        return ps.scrap_sheets(payload.sheet_lo, payload.sheet_hi)
+    except (ps.PrintServiceError, RangeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/scrap", tags=["print-ops"])
+def scrap_overview() -> dict[str, Any]:
+    """报废并集与已封箱碰撞留痕（重启后可追溯）。"""
+    return ps.scrap_overview()
 
 
 @app.exception_handler(SolverError)

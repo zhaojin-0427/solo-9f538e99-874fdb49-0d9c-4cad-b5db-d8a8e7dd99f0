@@ -85,6 +85,24 @@ class ViolationOut(BaseModel):
     required: int
 
 
+# ---------------- 印后流程 ----------------
+
+class PrintRunCreate(BaseModel):
+    job_id: StrictInt = Field(gt=0, description="有可行排版结果的排版任务号")
+    quantity: StrictInt = Field(
+        ge=1, le=100_000, description="本次登记印量（册），上限 10 万"
+    )
+
+
+class BoxClaimCreate(BaseModel):
+    box_size: StrictInt = Field(description="箱型：只支持 5 / 10 / 20 册")
+
+
+class ScrapCreate(BaseModel):
+    sheet_lo: StrictInt = Field(ge=1, description="报废纸张流水号下界（含）")
+    sheet_hi: StrictInt = Field(ge=1, description="报废纸张流水号上界（含）")
+
+
 class JobResultOut(BaseModel):
     feasible: bool
     translation: tuple[int, int] | None

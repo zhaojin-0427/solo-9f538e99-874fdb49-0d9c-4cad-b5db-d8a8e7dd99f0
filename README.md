@@ -97,12 +97,15 @@ uvicorn app.main:app --reload
 ## 6. 测试与演示
 
 ```bash
-pytest -q                      # 求解器几何（含暴力交叉验证）+ API 端到端
-python -I scripts/demo.py      # 两个指定场景的端到端演示
+pytest -q                      # 求解器几何 + 排版 API + 印后流程 + 十万册规模
+python -I scripts/demo.py      # 两个指定排版场景的端到端演示
 ```
 
 `tests/test_solver.py` 用独立暴力枚举（逐候选、逐残差点校验边界与点距）
 与向量化求解器做随机交叉验证，默认 60 组（另有人工 300 组强化验证脚本）。
+印后相关测试：`test_ranges.py`（区间算法）、`test_print_ops.py`
+（登记/领箱/报废/封箱、冲突优先级、并发、重启持久化）、
+`test_scale.py`（十万册仅区间块存储且耗时与册数无关）。
 
 ### 演示场景
 - **场景 1：单张可印、整批无解**——第一张能排出可行平移；加入双面点过近的
@@ -114,19 +117,71 @@ python -I scripts/demo.py      # 两个指定场景的端到端演示
 
 ```
 app/
-  solver.py      # 整数求解器（矩形最近距离 + 二维网格桶 + 禁用矩阵）
-  database.py    # SQLite/WAL 持久化与版本号
-  models.py      # Pydantic 模型与输入校验
-  service.py     # 异步任务、校准版本复检与重算
-  main.py        # FastAPI 路由（含 /docs  multipart 上传）
-tests/           # 暴力交叉验证 + API 端到端
-scripts/demo.py  # 两个指定场景演示
-scripts/sample_dots/  # 可在 /docs 上传的示例点稿
+  solver.py        # 整数求解器（矩形最近距离 + 二维网格桶 + 禁用矩阵）
+  ranges.py        # 闭区间运算（合并/相减/空档定位/纸张↔册号换算），不扫号
+  database.py      # SQLite/WAL 持久化、版本号、BEGIN IMMEDIATE 写事务
+  models.py        # Pydantic 模型与输入校验
+  service.py       # 排版异步任务、校准版本复检与重算
+  print_service.py # 印后：印量登记/领箱/报废/封箱业务（区间块 + 串行事务）
+  main.py          # FastAPI 路由（含 /docs multipart 上传）
+tests/             # 暴力交叉验证 + 排版 API + 印后流程 + 规模验证
+scripts/demo.py        # 两个排版场景演示
+scripts/live_demo.py   # 印后全流程真实 HTTP 实测
+scripts/sample_dots/   # 可在 /docs 上传的示例点稿
 ```
 
-## 8. 已知边界 / 缺项
+## 8. 印后流程：印量登记 / 领箱 / 报废 / 封箱
+
+排版任务出可行结果后，进入印后管理。所有册号、纸张流水号都**只以区间块
+存储，不逐册建账、不扫号**，运算量只与区间块数有关，与册数无关。
+
+### 8.1 业务规则
+- **印量登记** `POST /print-runs`：凭**有可行排版结果**的任务号登记，单次
+  上限 10 万册。整批纸张从 1 连续编号，册号沿历史登记连续顺延，每册沿用
+  原任务的张序（每册张数 = 任务点稿张数）。
+- **领箱** `POST /box-orders/claim`：箱型仅 5 / 10 / 20 册，领取**最早一段
+  连续可用册**；已领未封（open）与已封（sealed）的册不能重复领，废册不可领；
+  没有能装满所选箱型的连续号段时返回 `409` 告知，**不逐段凑零散号段**。
+- **报废** `POST /scrap`：质检员报废一段纸张流水号（含首尾）。
+  - 波及**未封箱**：原单作废（void），单内完好册自动回到可领池，可再领；
+  - 波及**已封箱**：箱单保留，结果 `sealed_affected_orders` 列出受影响箱号、
+    废册区间与册数，并在 `scrap_impacts` 留痕。
+- **封箱** `POST /box-orders/{id}/seal`：凭箱单号封箱。与报废冲突时
+  **以先办成的操作为准**（写事务 `BEGIN IMMEDIATE` 串行化）：
+  先封箱则箱保留、报废回报箱号；先报废则单作废、封箱返回 `409`。
+- **重启可查可封**：全部落 SQLite（命名卷 `emboss-data`），重启后箱单、
+  报废并集、碰撞留痕均可查询，open 单仍可封箱。
+
+### 8.2 “不逐册建账/扫号”如何落地
+- 表 `print_runs` / `box_orders` / `scrap_ranges` 各存区间端点，没有任何
+  每册或每张的行；十万册登记后 `print_runs` 仍只有 1 行。
+- 废册由纸张报废区间经区间端点换算（`app/ranges.py::defective_book_intervals`），
+  领箱在“废册 ∪ 已占册”合并块的空档上用算术定位最早整箱
+  （`first_run`），空档不足整箱整体跳过。
+- 报废只对纸张区间**相交**的箱单做索引范围扫描
+  （`box_orders_touching_sheets`），不翻无关箱单。
+
+### 8.3 印后端点
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/print-runs` | 凭可行任务登记印量（≤10 万册） |
+| GET | `/print-runs` | 印量登记列表 |
+| POST | `/box-orders/claim` | 领 5/10/20 册箱单（无号段 409） |
+| GET | `/box-orders` | 查箱单，可按 `status=open/sealed/void` 过滤 |
+| GET | `/box-orders/{id}` | 查单个箱单 |
+| POST | `/box-orders/{id}/seal` | 封箱（与先办成的报废冲突 409） |
+| POST | `/scrap` | 报废纸张流水号闭区间 |
+| GET | `/scrap` | 报废并集 + 已封箱碰撞留痕 |
+
+```bash
+python -I scripts/live_demo.py http://localhost:8000   # 印后全流程实测
+```
+
+## 9. 已知边界 / 缺项
 - 任务在进程内线程池执行，未引入外部队列；多副本部署时任务不跨进程调度
   （单容器 Compose 部署满足需求）。
+- 印后写操作靠单进程写锁 + SQLite `BEGIN IMMEDIATE` 串行化，定位为单容器
+  内网服务；多副本水平扩展需换用带行锁/事务的集中式数据库。
 - 未做用户认证/多租户，定位为机台内网服务。
 - 点距为欧氏直线距离；若后续需要区分正反面不同点距或非矩形误差域，
   需扩展校准与判据模型。
