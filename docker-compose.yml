@@ -1,0 +1,12 @@
+services:
+  emboss-api:
+    build: .
+    container_name: emboss-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - emboss-data:/srv/data
+    restart: unless-stopped
+
+volumes:
+  emboss-data:
